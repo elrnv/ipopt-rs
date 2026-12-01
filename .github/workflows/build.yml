@@ -178,8 +178,20 @@ jobs:
           "LIBCLANG_PATH=$(Split-Path -Parent $clang)" >> $env:GITHUB_ENV
 
       - name: Test both crates
-        shell: bash
-        run: .github/ci/test.sh
+        # Git Bash can put its own link.exe ahead of Visual Studio's linker.
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $linker = (Get-Command link.exe -CommandType Application).Source
+          Write-Host "Using linker: $linker"
+
+          $cargoArgs = @('--verbose')
+          if ($env:PROFILE -eq 'release') {
+            $cargoArgs += '--release'
+          }
+
+          cargo test --all @cargoArgs
+          cargo test --manifest-path ipopt-sys/Cargo.toml @cargoArgs
 
       - name: Upload build diagnostics
         if: failure()
