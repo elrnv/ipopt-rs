@@ -50,6 +50,8 @@ const VERSION: &str = "3.12.13";
 const MIN_VERSION: &str = "3.11.9";
 #[cfg(not(target_os = "windows"))]
 const BINARY_DL_URL: &str = "https://github.com/JuliaOpt/IpoptBuilder/releases/download/";
+#[cfg(not(target_os = "windows"))]
+const BINARY_VERSION: &str = "3.12.10";
 // hashes For 3.13.0:
 //const SOURCE_MD5: &str = "e6a8d1626b38a816b3ea381b85dfabb6";
 //const SOURCE_SHA1: &str = "73c427ce4cae1081f2b3fd9007fba3180c3c6f9d";
@@ -81,9 +83,9 @@ mod platform {
     pub static BUILD_FLAGS: [&str; 1] = ["--disable-shared"];
     pub static LIB_EXT: &str = "a";
     pub static DYNAMIC_LIB_EXT: &str = "dylib";
-    pub static BINARY_SUFFIX: &str = "x86_64-apple-darwin14.tar.gz";
-    pub static BINARY_MD5: &str = "59825a6b7e40929ff2c88fb23dc82b7c";
-    pub static BINARY_SHA1: &str = "a24f1def1ce9fc33393779b574cea9bfb4765c4f";
+    pub static BINARY_SUFFIX: &str = "x86_64-apple-darwin14-gcc8.tar.gz";
+    pub static BINARY_MD5: &str = "d092e85a0ea2d8e58ca0f42c24b8dc9e";
+    pub static BINARY_SHA1: &str = "e4939dc8a118832803abe86735e4b7acd95679d2";
 }
 
 #[cfg(target_os = "linux")]
@@ -119,13 +121,13 @@ use crate::platform::*;
 lazy_static! {
     static ref BINARY_NAME: String = format!(
         "IpoptBuilder.v{ver}.{suffix}",
-        ver = VERSION,
+        ver = BINARY_VERSION,
         suffix = BINARY_SUFFIX
     );
     static ref BINARY_URL: String = format!(
         "{dl}v{ver}-1-static/{name}",
         dl = BINARY_DL_URL,
-        ver = VERSION,
+        ver = BINARY_VERSION,
         name = BINARY_NAME.as_str()
     );
 }
@@ -139,11 +141,44 @@ fn init_logger() {
 fn main() {
     init_logger();
     println!("cargo:rerun-if-env-changed=IPOPT_DIR");
+    println!("cargo:rerun-if-env-changed=IPOPT_BUILD_METHOD");
+    println!("cargo:rerun-if-env-changed=MKLROOT");
+    println!("cargo:rerun-if-env-changed=TBBROOT");
     println!("cargo:rerun-if-changed=cnlp/CMakeLists.txt");
     println!("cargo:rerun-if-changed=cnlp/src/c_api.cpp");
     println!("cargo:rerun-if-changed=cnlp/src/c_api.h");
     println!("cargo:rerun-if-changed=cnlp/src/nlp.cpp");
     println!("cargo:rerun-if-changed=cnlp/src/nlp.hpp");
+
+    // Explicit selection makes each acquisition path independently testable: a failed
+    // source build must not silently turn a source-build CI job into a download test.
+    let method = env::var("IPOPT_BUILD_METHOD").unwrap_or_else(|_| "auto".to_string());
+    if method != "auto" {
+        let result = match method.as_str() {
+            #[cfg(target_os = "windows")]
+            "installed" => try_windows_install(),
+            #[cfg(not(target_os = "windows"))]
+            "pkg-config" => try_pkg_config(),
+            #[cfg(not(target_os = "windows"))]
+            "system" => try_system_install(),
+            #[cfg(not(target_os = "windows"))]
+            "source" => build_and_install_ipopt(SourceBackend::Default),
+            #[cfg(not(target_os = "windows"))]
+            "source-mkl" => build_and_install_ipopt(SourceBackend::Mkl),
+            #[cfg(target_os = "linux")]
+            "source-netlib" => build_and_install_ipopt(SourceBackend::Netlib),
+            "prebuilt" => download_and_install_prebuilt_binary(),
+            _ => panic!(
+                "Unsupported IPOPT_BUILD_METHOD {:?} on this platform",
+                method
+            ),
+        };
+        let link_info =
+            result.unwrap_or_else(|err| panic!("IPOPT_BUILD_METHOD={} failed: {:?}", method, err));
+        link(build_cnlp(&link_info.include_paths), link_info)
+            .expect("Failed to create bindings for Ipopt library.");
+        return;
+    }
 
     let mut msg = String::from("\n\n");
 
@@ -196,7 +231,7 @@ fn main() {
     }
 
     #[cfg(not(target_os = "windows"))]
-    match build_and_install_ipopt() {
+    match build_and_install_ipopt(SourceBackend::Auto) {
         Ok(link_info) => {
             link(build_cnlp(&link_info.include_paths), link_info)
                 .expect("Failed to create bindings for Ipopt library.");
@@ -401,6 +436,9 @@ fn try_system_install() -> Result<LinkInfo, Error> {
 /// Download the ipopt prebuilt binary from JuliaOpt and install it.
 #[cfg(not(target_os = "windows"))]
 fn download_and_install_prebuilt_binary() -> Result<LinkInfo, Error> {
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") {
+        return Err(Error::UnsupportedPlatform);
+    }
     info!("Download and install prebuilt Ipopt binary");
 
     let file_name = BINARY_NAME.clone();
@@ -433,7 +471,7 @@ fn download_and_install_prebuilt_binary() -> Result<LinkInfo, Error> {
     let library_path = lib_dir.join(&library_file);
     debug!("library_path = {:?}", &library_path);
 
-    if library_path.exists() {
+    if library_path.exists() && cached_build_method_matches() {
         // Nothing to be done, library is already installed
         return Ok(load_link_info()?);
     }
@@ -764,7 +802,19 @@ fn save_link_info(info: &LinkInfo) -> Result<(), Error> {
     let json = serde_json::to_string(info).expect("Failed to serialize link info.");
     let mut file = fs::File::create(link_info_path())?;
     write!(&mut file, "{}", json)?;
+    let method = env::var("IPOPT_BUILD_METHOD").unwrap_or_else(|_| "auto".to_string());
+    fs::write(
+        link_info_path().with_file_name("ipopt_build_method"),
+        method,
+    )?;
     Ok(())
+}
+
+fn cached_build_method_matches() -> bool {
+    let method = env::var("IPOPT_BUILD_METHOD").unwrap_or_else(|_| "auto".to_string());
+    fs::read_to_string(link_info_path().with_file_name("ipopt_build_method"))
+        .map(|cached| cached == method)
+        .unwrap_or(false)
 }
 
 // Read the Pkg-Config-like file to check how the ipopt library was installed so we don't have to
@@ -904,7 +954,7 @@ fn download_tarball(
 
 /// Build Ipopt statically linked to MKL if possible. Return the path to the ipopt library.
 #[cfg(not(target_os = "windows"))]
-fn build_and_install_ipopt() -> Result<LinkInfo, Error> {
+fn build_and_install_ipopt(backend: SourceBackend) -> Result<LinkInfo, Error> {
     // Compile ipopt from source
     // Build URL to download from
     let binary_url = format!("{}{}.tar.gz", SOURCE_URL, VERSION);
@@ -936,7 +986,7 @@ fn build_and_install_ipopt() -> Result<LinkInfo, Error> {
     let install_dir = output.clone();
     let library_file = format!("lib{}.{}", LIBRARY, LIB_EXT);
     let library_path = install_dir.join("lib").join(&library_file);
-    if library_path.exists() {
+    if library_path.exists() && cached_build_method_matches() {
         // Library is already installed, retrieve link info and return.
         return Ok(load_link_info()?);
     }
@@ -972,8 +1022,14 @@ fn build_and_install_ipopt() -> Result<LinkInfo, Error> {
     env::set_current_dir(build_dir).unwrap();
 
     // Build a static lib for ipopt.
-    let res = build_with_mkl(&install_dir, debug)
-        .or_else(|_| build_with_default_blas(&install_dir, debug));
+    let res = match backend {
+        SourceBackend::Auto => build_with_mkl(&install_dir, debug)
+            .or_else(|_| build_with_default_blas(&install_dir, debug, SourceBackend::Auto)),
+        SourceBackend::Mkl => build_with_mkl(&install_dir, debug),
+        SourceBackend::Default => build_with_default_blas(&install_dir, debug, backend),
+        #[cfg(target_os = "linux")]
+        SourceBackend::Netlib => build_with_default_blas(&install_dir, debug, backend),
+    };
 
     // Restore current directory
     env::set_current_dir(proj_root_dir).unwrap();
@@ -983,6 +1039,17 @@ fn build_and_install_ipopt() -> Result<LinkInfo, Error> {
     save_link_info(&libs_info)?;
 
     Ok(libs_info)
+}
+
+/// Linear algebra backend for Unix source builds.
+#[cfg(not(target_os = "windows"))]
+#[derive(Clone, Copy)]
+enum SourceBackend {
+    Auto,
+    Mkl,
+    Default,
+    #[cfg(target_os = "linux")]
+    Netlib,
 }
 
 /// The kind of library being linked by rustc.
@@ -1293,9 +1360,41 @@ fn download_and_unpack_thirdparty(
     Ok(())
 }
 
+// The pinned third-party builders predate HTTPS and assume wget is installed.
+#[cfg(not(target_os = "windows"))]
+fn prepare_thirdparty_script(path: &Path) -> Result<(), Error> {
+    let script = fs::read_to_string(path)?;
+    let script = script
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("wgetcmd=") {
+                "wgetcmd=\"curl -f -L -O\"".to_string()
+            } else if line.starts_with("wgetcount=") {
+                // We use curl even when wget is absent on Linux.
+                "wgetcount=1".to_string()
+            } else {
+                line.replace("http://", "https://")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(path, format!("{}\n", script))?;
+    Ok(())
+}
+
 // Build Ipopt static lib with Default libs.
 #[cfg(not(target_os = "windows"))]
-fn build_with_default_blas(install_dir: &Path, debug: bool) -> Result<LinkInfo, Error> {
+fn build_with_default_blas(
+    install_dir: &Path,
+    debug: bool,
+    backend: SourceBackend,
+) -> Result<LinkInfo, Error> {
+    #[cfg(target_os = "linux")]
+    let mut netlib = matches!(backend, SourceBackend::Netlib);
+    #[cfg(not(target_os = "linux"))]
+    let mut netlib = false;
+    #[cfg(not(target_os = "linux"))]
+    let _ = backend;
     let build_dir = env::current_dir().unwrap();
     let root_dir = build_dir.parent().unwrap().parent().unwrap();
     let mut link_libs = vec![(LibKind::Static, "ipopt".to_string())];
@@ -1324,21 +1423,36 @@ fn build_with_default_blas(install_dir: &Path, debug: bool) -> Result<LinkInfo, 
         MUMPS_SHA1,
     )?;
 
-    let set_wget_cmd = "s/wgetcmd=ftp/wgetcmd=\"curl -L -O\"/g";
-
     env::set_current_dir(metis_dir).unwrap();
-    run("sed", |cmd| {
-        cmd.arg("-i~").arg(set_wget_cmd).arg("get.Metis")
-    });
+    prepare_thirdparty_script(Path::new("get.Metis"))?;
     run(
         env::current_dir()?.join("get.Metis").to_str().unwrap(),
         |cmd| cmd,
     );
 
+    // METIS 4 comments out this variadic prototype. Apart from failing on
+    // current Clang, that passes varargs incorrectly on macOS ARM. Use void*
+    // for the first pointer so callers need no incompatible pointer casts.
+    let metis_lib = Path::new("metis-4.0/Lib");
+    let prototype = metis_lib.join("proto.h");
+    fs::write(
+        &prototype,
+        fs::read_to_string(&prototype)?
+            .replace("/*void GKfree(void **,...); */", "void GKfree(void *,...);"),
+    )?;
+    let implementation = metis_lib.join("util.c");
+    fs::write(
+        &implementation,
+        fs::read_to_string(&implementation)?
+            .replace(
+                "void GKfree(void **ptr1,...)\n{",
+                "void GKfree(void *first,...)\n{\n  void **ptr1 = (void **)first;",
+            )
+            .replace("va_start(plist, ptr1);", "va_start(plist, first);"),
+    )?;
+
     env::set_current_dir(mumps_dir).unwrap();
-    run("sed", |cmd| {
-        cmd.arg("-i~").arg(set_wget_cmd).arg("get.Mumps")
-    });
+    prepare_thirdparty_script(Path::new("get.Mumps"))?;
     run(
         env::current_dir()?.join("get.Mumps").to_str().unwrap(),
         |cmd| cmd,
@@ -1348,32 +1462,55 @@ fn build_with_default_blas(install_dir: &Path, debug: bool) -> Result<LinkInfo, 
     link_libs.push((LibKind::Static, "coinmetis".to_string()));
 
     if cfg!(target_os = "linux") {
-        if let Ok(mut openblas_lib) = find_linux_lib("openblas", "cblas.h") {
+        let openblas = if netlib {
+            Err(Error::SystemLibNotFound)
+        } else {
+            find_linux_lib("openblas", "cblas.h")
+        };
+        if matches!(backend, SourceBackend::Default) && openblas.is_err() {
+            return Err(Error::SystemLibNotFound);
+        }
+        if let Ok(mut openblas_lib) = openblas {
             link_libs.append(&mut openblas_lib.libs);
             search_paths.append(&mut openblas_lib.search_paths);
             include_paths.append(&mut openblas_lib.include_paths);
         } else {
+            netlib = true;
             // Couldn't find system installed openblas. Build the blas library included with Ipopt.
+            // GitHub's Ipopt archive contains empty external directories, so fetch
+            // the compatible autotools builders before running their download scripts.
+            download_and_unpack_thirdparty(
+                &third_party,
+                "Blas",
+                "https://github.com/coin-or-tools/ThirdParty-Blas/archive/releases/",
+                "1.4.7",
+                "8b1d87b992c0effa284b2889bb9796d0",
+                "7ed3c0fcb42d41f1e494857ffe88e97d92d2562a",
+            )?;
+            download_and_unpack_thirdparty(
+                &third_party,
+                "Lapack",
+                "https://github.com/coin-or-tools/ThirdParty-Lapack/archive/releases/",
+                "1.5.5",
+                "49e69317f0cb1d994aac5b34f7d42b97",
+                "afc9a0caeb1f4611a9f904fbecaacfa6149695ba",
+            )?;
             let blas_dir = third_party.join("Blas");
             env::set_current_dir(blas_dir).unwrap();
-            run("sed", |cmd| {
-                cmd.arg("-i~").arg(set_wget_cmd).arg("get.Blas")
-            });
+            prepare_thirdparty_script(Path::new("get.Blas"))?;
             run(
                 env::current_dir()?.join("get.Blas").to_str().unwrap(),
                 |cmd| cmd,
             );
             let lapack_dir = third_party.join("Lapack");
             env::set_current_dir(lapack_dir).unwrap();
-            run("sed", |cmd| {
-                cmd.arg("-i~").arg(set_wget_cmd).arg("get.Lapack")
-            });
+            prepare_thirdparty_script(Path::new("get.Lapack"))?;
             run(
                 env::current_dir()?.join("get.Lapack").to_str().unwrap(),
                 |cmd| cmd,
             );
-            link_libs.push((LibKind::Static, "coinblas".to_string()));
             link_libs.push((LibKind::Static, "coinlapack".to_string()));
+            link_libs.push((LibKind::Static, "coinblas".to_string()));
         }
         // This is a prerequisite on linux systems
         link_libs.push((LibKind::Dynamic, "gfortran".to_string()));
@@ -1389,6 +1526,10 @@ fn build_with_default_blas(install_dir: &Path, debug: bool) -> Result<LinkInfo, 
         let cmd = cmd
             .arg(format!("--prefix={}", install_dir.display()))
             .args(&BUILD_FLAGS);
+
+        if netlib {
+            cmd.arg("--with-blas=BUILD").arg("--with-lapack=BUILD");
+        }
 
         if debug {
             cmd.arg(format!("--enable-debug-ipopt"))

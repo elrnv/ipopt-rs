@@ -1,0 +1,192 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unix:
+    name: ${{ matrix.platform.name }} / ${{ matrix.platform.method }} / ${{ matrix.profile }}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [debug, release]
+        platform:
+          - { name: Linux, runner: ubuntu-24.04, method: auto }
+          - { name: Linux, runner: ubuntu-24.04, method: pkg-config-static }
+          - { name: Linux, runner: ubuntu-24.04, method: pkg-config-dynamic }
+          - { name: Linux, runner: ubuntu-24.04, method: system }
+          - { name: Linux, runner: ubuntu-24.04, method: source }
+          - { name: Linux, runner: ubuntu-24.04, method: source-netlib }
+          - { name: Linux, runner: ubuntu-24.04, method: source-mkl }
+          - { name: Linux, runner: ubuntu-24.04, method: prebuilt }
+          - { name: macOS Intel, runner: macos-15-intel, method: auto }
+          - { name: macOS Intel, runner: macos-15-intel, method: pkg-config }
+          - { name: macOS Intel, runner: macos-15-intel, method: system }
+          - { name: macOS Intel, runner: macos-15-intel, method: source }
+          - { name: macOS Intel, runner: macos-15-intel, method: source-mkl }
+          - { name: macOS Intel, runner: macos-15-intel, method: prebuilt }
+          # The legacy JuliaOpt downloads and MKL package are Intel-only.
+          - { name: macOS ARM, runner: macos-15, method: pkg-config }
+          - { name: macOS ARM, runner: macos-15, method: source }
+    env:
+      RUST_LOG: info
+      RUST_BACKTRACE: 1
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      IPOPT_BUILD_METHOD: ${{ matrix.platform.method }}
+      ADD_FFLAGS: -fallow-argument-mismatch
+      ADD_CFLAGS: -std=gnu89 -Wno-error=implicit-function-declaration
+      ADD_CXXFLAGS: -std=c++11
+      PROFILE: ${{ matrix.profile }}
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config libclang-dev libssl-dev gfortran llvm-dev
+          echo "LIBCLANG_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
+
+      - name: Install macOS build tools
+        if: runner.os == 'macOS'
+        run: |
+          brew install cmake pkg-config llvm openssl@3 gcc
+          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "FC=$(command -v gfortran)" >> "$GITHUB_ENV"
+          echo "F77=$(command -v gfortran)" >> "$GITHUB_ENV"
+          fortran_lib=$(dirname "$(gfortran -print-file-name=libgfortran.dylib)")
+          echo "LIBRARY_PATH=$fortran_lib${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "IPOPT_RUNTIME_LIBRARY_PATH=$fortran_lib" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$fortran_lib" >> "$GITHUB_ENV"
+
+      - name: Install Linux Ipopt
+        if: runner.os == 'Linux' && (matrix.platform.method == 'auto' || startsWith(matrix.platform.method, 'pkg-config') || matrix.platform.method == 'system')
+        run: |
+          sudo apt-get install -y coinor-libipopt-dev
+          case "$IPOPT_BUILD_METHOD" in
+            pkg-config-static)
+              test -f /usr/lib/libipopt.a
+              echo "IPOPT_BUILD_METHOD=pkg-config" >> "$GITHUB_ENV"
+              ;;
+            pkg-config-dynamic)
+              sudo rm /usr/lib/libipopt.a
+              echo "IPOPT_BUILD_METHOD=pkg-config" >> "$GITHUB_ENV"
+              ;;
+          esac
+
+      - name: Install macOS Ipopt
+        if: runner.os == 'macOS' && (matrix.platform.method == 'auto' || matrix.platform.method == 'pkg-config' || matrix.platform.method == 'system')
+        run: |
+          brew install ipopt
+          if [ "$IPOPT_BUILD_METHOD" = system ]; then
+            # Direct discovery checks /usr/local and the older include/coin layout.
+            # Keep the actual Homebrew dylib in place so its dependency paths work.
+            sudo mkdir -p /usr/local/include /usr/local/lib
+            sudo ln -s "$(brew --prefix ipopt)/include/coin-or" /usr/local/include/coin
+            sudo ln -s "$(brew --prefix ipopt)/lib/libipopt.dylib" /usr/local/lib/libipopt.1.dylib
+            sudo ln -sf "$(brew --prefix ipopt)/lib/libipopt.dylib" /usr/local/lib/libipopt.dylib
+          fi
+
+      - name: Install OpenBLAS for Linux source build
+        if: runner.os == 'Linux' && matrix.platform.method == 'source'
+        run: sudo apt-get install -y libopenblas-dev
+
+      - name: Install Intel MKL and TBB
+        if: matrix.platform.method == 'source-mkl'
+        run: |
+          # 2023.2 is the last MKL release with macOS Intel wheels.
+          python3 -m venv "$RUNNER_TEMP/mkl"
+          "$RUNNER_TEMP/mkl/bin/pip" install 'mkl-static==2023.2.0' 'tbb==2021.10.0'
+          test -f "$RUNNER_TEMP/mkl/lib/libmkl_intel_lp64.a"
+          test -f "$RUNNER_TEMP/mkl/lib/libmkl_tbb_thread.a"
+          test -f "$RUNNER_TEMP/mkl/lib/libmkl_core.a"
+          echo "MKLROOT=$RUNNER_TEMP/mkl" >> "$GITHUB_ENV"
+          echo "TBBROOT=$RUNNER_TEMP/mkl" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$RUNNER_TEMP/mkl/lib${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/mkl/lib" >> "$GITHUB_ENV"
+          echo "IPOPT_RUNTIME_LIBRARY_PATH=$RUNNER_TEMP/mkl/lib${IPOPT_RUNTIME_LIBRARY_PATH:+:$IPOPT_RUNTIME_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=${RUSTFLAGS:-} -L native=$RUNNER_TEMP/mkl/lib" >> "$GITHUB_ENV"
+
+      - name: Test both crates
+        shell: bash
+        run: .github/ci/test.sh
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.platform.name }}-${{ matrix.platform.method }}-${{ matrix.profile }}
+          path: |
+            target/**/build/ipopt-sys-*/output
+            target/**/build/ipopt-sys-*/stderr
+            target/**/build/ipopt-sys-*/out/ipopt_config.json
+            ipopt-sys/target/**/config.log
+
+  windows:
+    name: Windows MSVC / ${{ matrix.method }} / ${{ matrix.profile }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        method: [auto, installed, prebuilt]
+        profile: [debug, release]
+    env:
+      RUST_LOG: info
+      RUST_BACKTRACE: 1
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      IPOPT_BUILD_METHOD: ${{ matrix.method }}
+      PROFILE: ${{ matrix.profile }}
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Ipopt
+        if: matrix.method == 'installed'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'ipopt.zip'
+          $root = Join-Path $env:RUNNER_TEMP 'ipopt'
+          Invoke-WebRequest `
+            -Uri 'https://github.com/coin-or/Ipopt/releases/download/releases%2F3.13.3/Ipopt-3.13.3-win64-msvs2019-md.zip' `
+            -OutFile $archive
+          $expected = 'b7e54608ced9022d6700641f9a105be42f339c6b65a580a149bc62c18395a1ec'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) {
+            throw 'Ipopt archive SHA256 mismatch'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root -Force
+          $install = Get-ChildItem -LiteralPath $root -Directory | Select-Object -First 1
+          "IPOPT_DIR=$($install.FullName)" >> $env:GITHUB_ENV
+          "$($install.FullName)\bin" >> $env:GITHUB_PATH
+
+      - name: Configure LLVM
+        shell: pwsh
+        run: |
+          $clang = (Get-Command clang.exe).Source
+          "LIBCLANG_PATH=$(Split-Path -Parent $clang)" >> $env:GITHUB_ENV
+
+      - name: Test both crates
+        shell: bash
+        run: .github/ci/test.sh
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-windows-${{ matrix.method }}-${{ matrix.profile }}
+          path: |
+            target/**/build/ipopt-sys-*/output
+            target/**/build/ipopt-sys-*/stderr
+            target/**/build/ipopt-sys-*/out/ipopt_config.json
