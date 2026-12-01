@@ -182,7 +182,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $linker = (Get-Command link.exe -CommandType Application).Source
+          $linker = Get-Command link.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source
           Write-Host "Using linker: $linker"
 
           $cargoArgs = @('--verbose')
