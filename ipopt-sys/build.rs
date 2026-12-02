@@ -15,7 +15,7 @@
 use curl::easy::Easy;
 use log::*;
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use sha2::{Digest, Sha256};
 #[cfg(not(target_os = "windows"))]
 use {flate2::read::GzDecoder, lazy_static::lazy_static, std::process::Command, tar::Archive};
@@ -607,7 +607,7 @@ fn stage_windows_import_library(source: &Path) -> Result<PathBuf, Error> {
     Ok(destination_dir)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn download_file(path: &Path, url: &str, sha256: &str) -> Result<(), Error> {
     if check_sha256(path, sha256).is_ok() {
         return Ok(());
@@ -637,7 +637,7 @@ fn download_file(path: &Path, url: &str, sha256: &str) -> Result<(), Error> {
     result
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn download_file_to_path(path: &Path, url: &str) -> Result<(), Error> {
     let file = File::create(path)?;
     let mut writer = BufWriter::new(file);
@@ -661,7 +661,7 @@ fn download_file_to_path(path: &Path, url: &str) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn check_sha256(path: &Path, expected: &str) -> Result<(), Error> {
     use std::io::Read;
 
@@ -1381,6 +1381,30 @@ fn prepare_thirdparty_script(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn prepare_netlib_sources(third_party: &Path) -> Result<(), Error> {
+    // The legacy COIN-OR makefiles expect fixed-form BLAS files such as dnrm2.f.
+    // Newer standalone BLAS tarballs ship some of those routines as .f90 files.
+    let archive_path = third_party.join("lapack-3.4.2.tgz");
+    download_file(
+        &archive_path,
+        "https://www.netlib.org/lapack/lapack-3.4.2.tgz",
+        "60a65daaf16ec315034675942618a2230521ea7adf85eea788ee54841072faf0",
+    )?;
+    Archive::new(GzDecoder::new(File::open(archive_path)?)).unpack(third_party)?;
+
+    let sources = third_party.join("lapack-3.4.2");
+    let blas = third_party.join("Blas");
+    for entry in fs::read_dir(sources.join("BLAS/SRC"))? {
+        let entry = entry?;
+        if entry.path().extension().and_then(|ext| ext.to_str()) == Some("f") {
+            fs::copy(entry.path(), blas.join(entry.file_name()))?;
+        }
+    }
+    fs::rename(sources, third_party.join("Lapack/LAPACK"))?;
+    Ok(())
+}
+
 // Build Ipopt static lib with Default libs.
 #[cfg(not(target_os = "windows"))]
 fn build_with_default_blas(
@@ -1477,7 +1501,7 @@ fn build_with_default_blas(
             netlib = true;
             // Couldn't find system installed openblas. Build the blas library included with Ipopt.
             // GitHub's Ipopt archive contains empty external directories, so fetch
-            // the compatible autotools builders before running their download scripts.
+            // the compatible autotools builders and their pinned source files.
             download_and_unpack_thirdparty(
                 &third_party,
                 "Blas",
@@ -1494,20 +1518,8 @@ fn build_with_default_blas(
                 "49e69317f0cb1d994aac5b34f7d42b97",
                 "afc9a0caeb1f4611a9f904fbecaacfa6149695ba",
             )?;
-            let blas_dir = third_party.join("Blas");
-            env::set_current_dir(blas_dir).unwrap();
-            prepare_thirdparty_script(Path::new("get.Blas"))?;
-            run(
-                env::current_dir()?.join("get.Blas").to_str().unwrap(),
-                |cmd| cmd,
-            );
-            let lapack_dir = third_party.join("Lapack");
-            env::set_current_dir(lapack_dir).unwrap();
-            prepare_thirdparty_script(Path::new("get.Lapack"))?;
-            run(
-                env::current_dir()?.join("get.Lapack").to_str().unwrap(),
-                |cmd| cmd,
-            );
+            #[cfg(target_os = "linux")]
+            prepare_netlib_sources(&third_party)?;
             link_libs.push((LibKind::Static, "coinlapack".to_string()));
             link_libs.push((LibKind::Static, "coinblas".to_string()));
         }

@@ -72,7 +72,7 @@ jobs:
       - name: Install Linux Ipopt
         if: runner.os == 'Linux' && (matrix.platform.method == 'auto' || startsWith(matrix.platform.method, 'pkg-config') || matrix.platform.method == 'system')
         run: |
-          sudo apt-get install -y coinor-libipopt-dev
+          sudo apt-get install -y coinor-libipopt-dev libblas-dev liblapack-dev
           case "$IPOPT_BUILD_METHOD" in
             pkg-config-static)
               test -f /usr/lib/libipopt.a
