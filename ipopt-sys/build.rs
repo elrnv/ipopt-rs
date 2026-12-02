@@ -376,18 +376,7 @@ fn try_pkg_config() -> Result<LinkInfo, Error> {
         .probe(LIBRARY)
     {
         Ok(lib) => {
-            let lib_type = check_pkg_config_lib_type(LIBRARY, &lib);
-            let link_info = LinkInfo {
-                libs: lib
-                    .libs
-                    .iter()
-                    .cloned()
-                    .map(|lib| (lib_type, lib))
-                    .collect(),
-                search_paths: lib.link_paths.clone(),
-                include_paths: lib.include_paths.clone(),
-            };
-
+            let link_info = pkg_config_link_info(LIBRARY, lib);
             save_link_info(&link_info)?;
 
             Ok(link_info)
@@ -1246,20 +1235,53 @@ fn build_with_mkl(install_dir: &Path, debug: bool) -> Result<LinkInfo, Error> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn check_pkg_config_lib_type(lib_name: &str, lib: &pkg_config::Library) -> LibKind {
-    let mut lib_type = LibKind::Dynamic;
-
-    if cfg!(target_os = "linux") {
-        // Check if there is a static library, in which case link to that. Otherwise fallback
-        // to dynamic linking.
-        let static_lib = format!("lib{}.a", lib_name);
-        for path in lib.link_paths.iter() {
-            if path.join(&static_lib).exists() {
-                lib_type = LibKind::Static;
-            }
-        }
+fn pkg_config_link_info(primary_lib: &str, lib: pkg_config::Library) -> LinkInfo {
+    let pkg_config::Library {
+        libs,
+        link_paths,
+        include_paths,
+        ..
+    } = lib;
+    let primary_kind = check_pkg_config_lib_type(primary_lib, &link_paths);
+    let libs = libs
+        .into_iter()
+        .map(|name| {
+            let kind = if matches!(primary_kind, LibKind::Static) && name != primary_lib {
+                check_pkg_config_lib_type(&name, &link_paths)
+            } else {
+                primary_kind
+            };
+            (kind, name)
+        })
+        .collect();
+    LinkInfo {
+        libs,
+        search_paths: link_paths,
+        include_paths,
     }
-    lib_type
+}
+
+#[cfg(not(target_os = "windows"))]
+fn check_pkg_config_lib_type(lib_name: &str, link_paths: &[PathBuf]) -> LibKind {
+    use std::io::Read;
+
+    if !cfg!(target_os = "linux") {
+        return LibKind::Dynamic;
+    }
+
+    // A file such as Ubuntu's libm.a can be a linker script. Rust can only
+    // bundle archives, so leave scripts and libraries without archives dynamic.
+    let static_lib = format!("lib{}.a", lib_name);
+    let magic = link_paths.iter().find_map(|dir| {
+        let mut file = File::open(dir.join(&static_lib)).ok()?;
+        let mut magic = [0; 8];
+        file.read_exact(&mut magic).ok()?;
+        Some(magic)
+    });
+    match magic.as_ref() {
+        Some(b"!<arch>\n" | b"!<thin>\n") => LibKind::Static,
+        _ => LibKind::Dynamic,
+    }
 }
 
 // TODO: This should be handled with an external *-sys crate.
@@ -1273,21 +1295,7 @@ fn find_linux_lib(library: &str, header: &str) -> Result<LinkInfo, Error> {
         .probe(library)
     {
         debug!("lib = {:?}", &lib);
-
-        let lib_type = check_pkg_config_lib_type(library, &lib);
-
-        let link_info = LinkInfo {
-            libs: lib
-                .libs
-                .iter()
-                .cloned()
-                .map(|lib| (lib_type, lib))
-                .collect(),
-            search_paths: lib.link_paths.clone(),
-            include_paths: lib.include_paths.clone(),
-        };
-
-        return Ok(link_info);
+        return Ok(pkg_config_link_info(library, lib));
     }
 
     info!("Couldn't find {} with pkg-config", library);
