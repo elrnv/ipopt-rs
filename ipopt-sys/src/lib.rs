@@ -76,16 +76,8 @@ mod tests {
         let mut user_data = UserData {
             g_offset: [0.0, 0.0],
         };
-        let udata_ptr = (&mut user_data) as *mut UserData;
-
-        /* solve the problem */
-        let sol = unsafe {
-            cnlp_solve(
-                nlp,
-                udata_ptr as CNLP_UserDataPtr, // Pointer to user data. This will be passed unmodified
-                                               // to the callback functions.
-            ) // Problem that is to be optimized.
-        };
+        // Solve the problem. Ipopt passes the user data pointer to its callbacks.
+        let sol = unsafe { cnlp_solve(nlp, std::ptr::from_mut(&mut user_data).cast()) };
 
         assert_eq!(
             sol.status,
@@ -150,7 +142,7 @@ mod tests {
             cnlp_set_intermediate_callback(nlp, None);
         }
 
-        let sol = unsafe { cnlp_solve(nlp, udata_ptr as CNLP_UserDataPtr) };
+        let sol = unsafe { cnlp_solve(nlp, std::ptr::from_mut(&mut user_data).cast()) };
 
         // Write solutions back to our managed Vecs
         x.copy_from_slice(unsafe { slice::from_raw_parts(sol.data.x, n) });

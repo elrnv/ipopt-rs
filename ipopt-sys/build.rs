@@ -475,9 +475,7 @@ fn download_and_install_prebuilt_binary() -> Result<LinkInfo, Error> {
     let tarball_path = download_dir.join(file_name);
     debug!("tarball_path = {:?}", &tarball_path);
 
-    if !tarball_path.exists() {
-        download_tarball(&tarball_path, &BINARY_URL, BINARY_MD5, BINARY_SHA1)?;
-    }
+    download_tarball(&tarball_path, &BINARY_URL, BINARY_MD5, BINARY_SHA1)?;
 
     // Remove previously extracted files if any
     debug!("unpacked_dir = {:?}", &unpacked_dir);
@@ -543,7 +541,9 @@ fn download_and_install_prebuilt_binary() -> Result<LinkInfo, Error> {
     fs::create_dir_all(&download_dir)?;
 
     let archive_path = download_dir.join("Ipopt-3.13.3-win64-msvs2019-md.zip");
-    download_file(&archive_path, WINDOWS_BINARY_URL, WINDOWS_BINARY_SHA256)?;
+    download_verified_file(&archive_path, WINDOWS_BINARY_URL, |path| {
+        check_sha256(path, WINDOWS_BINARY_SHA256)
+    })?;
 
     let unpacked_dir = download_dir.join(WINDOWS_BINARY_NAME);
     if !unpacked_dir.exists() {
@@ -596,9 +596,12 @@ fn stage_windows_import_library(source: &Path) -> Result<PathBuf, Error> {
     Ok(destination_dir)
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-fn download_file(path: &Path, url: &str, sha256: &str) -> Result<(), Error> {
-    if check_sha256(path, sha256).is_ok() {
+fn download_verified_file(
+    path: &Path,
+    url: &str,
+    verify: impl Fn(&Path) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if verify(path).is_ok() {
         return Ok(());
     }
 
@@ -611,6 +614,7 @@ fn download_file(path: &Path, url: &str, sha256: &str) -> Result<(), Error> {
         fs::remove_file(&temporary_path)?;
     }
 
+    info!("Downloading {}", url);
     let mut result = download_file_to_path(&temporary_path, url);
     for delay in [1, 2] {
         match result {
@@ -630,7 +634,7 @@ fn download_file(path: &Path, url: &str, sha256: &str) -> Result<(), Error> {
     }
 
     let result = result
-        .and_then(|()| check_sha256(&temporary_path, sha256))
+        .and_then(|()| verify(&temporary_path))
         .and_then(|()| {
             #[cfg(target_os = "windows")]
             if path.exists() {
@@ -645,7 +649,6 @@ fn download_file(path: &Path, url: &str, sha256: &str) -> Result<(), Error> {
     result
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn download_file_to_path(path: &Path, url: &str) -> Result<(), Error> {
     use std::time::Duration;
 
@@ -654,6 +657,7 @@ fn download_file_to_path(path: &Path, url: &str) -> Result<(), Error> {
     let mut easy = Easy::new();
     easy.follow_location(true)?;
     easy.connect_timeout(Duration::from_secs(15))?;
+    easy.timeout(Duration::from_secs(120))?;
     easy.low_speed_limit(1024)?;
     easy.low_speed_time(Duration::from_secs(30))?;
     easy.url(url).map_err(|_| Error::UrlFailure)?;
@@ -825,6 +829,7 @@ fn save_link_info(info: &LinkInfo) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(not(target_os = "windows"))]
 fn cached_build_method_matches() -> bool {
     let method = env::var("IPOPT_BUILD_METHOD").unwrap_or_else(|_| "auto".to_string());
     fs::read_to_string(link_info_path().with_file_name("ipopt_build_method"))
@@ -940,31 +945,9 @@ fn download_tarball(
     md5: &str,
     sha1: &str,
 ) -> Result<(), Error> {
-    if !tarball_path.exists() {
-        info!("Tarball doesn't exist, downloading...");
-        let f = File::create(tarball_path).unwrap();
-        let mut writer = BufWriter::new(f);
-        let mut easy = Easy::new();
-        easy.follow_location(true)?;
-        easy.url(binary_url).unwrap();
-        easy.write_function(move |data| Ok(writer.write(data).unwrap()))
-            .unwrap();
-        easy.perform().unwrap();
-
-        let response_code = easy.response_code().unwrap();
-        if response_code != 200 {
-            return Err(Error::DownloadFailure {
-                response_code,
-                url: binary_url.to_string(),
-            });
-        } else {
-            info!("Download successful!");
-        }
-    }
-
-    check_tarball_hashes(&tarball_path, md5, sha1)?;
-
-    Ok(())
+    download_verified_file(tarball_path, binary_url, |path| {
+        check_tarball_hashes(path, md5, sha1)
+    })
 }
 
 /// Build Ipopt statically linked to MKL if possible. Return the path to the ipopt library.
@@ -1358,6 +1341,7 @@ fn find_linux_lib(library: &str, header: &str) -> Result<LinkInfo, Error> {
 #[cfg(not(target_os = "windows"))]
 fn download_and_unpack_thirdparty(
     third_party: &Path,
+    cache_dir: &Path,
     name: &str,
     url: &str,
     version: &str,
@@ -1370,15 +1354,12 @@ fn download_and_unpack_thirdparty(
     );
     let file_name = format!("{}.tar.gz", version);
 
-    // Download Metis builder
-    let tarball_path = third_party.join(&file_name);
+    let tarball_path = cache_dir.join(format!("ThirdParty-{}-{}", name, file_name));
     debug!("tarball_path = {:?}", &tarball_path);
 
     let binary_url = format!("{}{}", url, &file_name);
 
-    if !tarball_path.exists() {
-        download_tarball(&tarball_path, &binary_url, md5, sha1)?;
-    }
+    download_tarball(&tarball_path, &binary_url, md5, sha1)?;
 
     let unpacked_dir = third_party.join(name);
 
@@ -1403,7 +1384,8 @@ fn prepare_thirdparty_script(path: &Path) -> Result<(), Error> {
         .lines()
         .map(|line| {
             if line.trim_start().starts_with("wgetcmd=") {
-                "wgetcmd=\"curl -f -L -O\"".to_string()
+                "wgetcmd=\"curl -f -L -O --connect-timeout 15 --max-time 120 --retry 2 --retry-max-time 180\""
+                    .to_string()
             } else if line.starts_with("wgetcount=") {
                 // We use curl even when wget is absent on Linux.
                 "wgetcount=1".to_string()
@@ -1422,10 +1404,15 @@ fn prepare_netlib_sources(third_party: &Path, cache_dir: &Path) -> Result<(), Er
     // The legacy COIN-OR makefiles expect fixed-form BLAS files such as dnrm2.f.
     // Newer standalone BLAS tarballs ship some of those routines as .f90 files.
     let archive_path = cache_dir.join("lapack-3.4.2.tgz");
-    download_file(
+    download_verified_file(
         &archive_path,
         "https://netlib.org/lapack/lapack-3.4.2.tgz",
-        "60a65daaf16ec315034675942618a2230521ea7adf85eea788ee54841072faf0",
+        |path| {
+            check_sha256(
+                path,
+                "60a65daaf16ec315034675942618a2230521ea7adf85eea788ee54841072faf0",
+            )
+        },
     )?;
     Archive::new(GzDecoder::new(File::open(archive_path)?)).unpack(third_party)?;
 
@@ -1462,11 +1449,13 @@ fn build_with_default_blas(
 
     // Build prepackaged solvers.
     let third_party = root_dir.join("ThirdParty");
+    let cache_dir = root_dir.parent().ok_or(Error::IOError)?;
     let metis_dir = third_party.join("Metis");
     let mumps_dir = third_party.join("Mumps");
 
     download_and_unpack_thirdparty(
         &third_party,
+        cache_dir,
         "Metis",
         METIS_URL,
         METIS_VERSION,
@@ -1475,6 +1464,7 @@ fn build_with_default_blas(
     )?;
     download_and_unpack_thirdparty(
         &third_party,
+        cache_dir,
         "Mumps",
         MUMPS_URL,
         MUMPS_VERSION,
@@ -1540,6 +1530,7 @@ fn build_with_default_blas(
             // the compatible autotools builders and their pinned source files.
             download_and_unpack_thirdparty(
                 &third_party,
+                cache_dir,
                 "Blas",
                 "https://github.com/coin-or-tools/ThirdParty-Blas/archive/releases/",
                 "1.4.7",
@@ -1548,6 +1539,7 @@ fn build_with_default_blas(
             )?;
             download_and_unpack_thirdparty(
                 &third_party,
+                cache_dir,
                 "Lapack",
                 "https://github.com/coin-or-tools/ThirdParty-Lapack/archive/releases/",
                 "1.5.5",
@@ -1555,7 +1547,7 @@ fn build_with_default_blas(
                 "afc9a0caeb1f4611a9f904fbecaacfa6149695ba",
             )?;
             #[cfg(target_os = "linux")]
-            prepare_netlib_sources(&third_party, root_dir.parent().ok_or(Error::IOError)?)?;
+            prepare_netlib_sources(&third_party, cache_dir)?;
             link_libs.push((LibKind::Static, "coinlapack".to_string()));
             link_libs.push((LibKind::Static, "coinblas".to_string()));
         }

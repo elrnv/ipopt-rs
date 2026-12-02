@@ -59,7 +59,15 @@ jobs:
       - name: Install macOS build tools
         if: runner.os == 'macOS'
         run: |
-          brew install cmake pkg-config llvm openssl@3 gcc
+          missing=()
+          for formula in cmake pkgconf llvm openssl@3 gcc; do
+            if ! brew list --versions "$formula" >/dev/null; then
+              missing+=("$formula")
+            fi
+          done
+          if ((${#missing[@]})); then
+            brew install "${missing[@]}"
+          fi
           echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
           echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
           echo "FC=$(command -v gfortran)" >> "$GITHUB_ENV"
@@ -119,17 +127,19 @@ jobs:
 
       - name: Test both crates
         shell: bash
+        timeout-minutes: 35
         run: .github/ci/test.sh
 
       - name: Upload build diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-${{ matrix.platform.name }}-${{ matrix.platform.method }}-${{ matrix.profile }}
+          if-no-files-found: ignore
           path: |
-            target/**/build/ipopt-sys-*/output
-            target/**/build/ipopt-sys-*/stderr
-            target/**/build/ipopt-sys-*/out/ipopt_config.json
+            target/**/build/ipopt-sys*/**/output
+            target/**/build/ipopt-sys*/**/stderr
+            target/**/build/ipopt-sys*/**/out/ipopt_config.json
             ipopt-sys/target/**/config.log
 
   windows:
@@ -150,7 +160,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-      - uses: ilammy/msvc-dev-cmd@v1
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install Ipopt
@@ -171,19 +180,21 @@ jobs:
           "IPOPT_DIR=$($install.FullName)" >> $env:GITHUB_ENV
           "$($install.FullName)\bin" >> $env:GITHUB_PATH
 
-      - name: Configure LLVM
-        shell: pwsh
-        run: |
-          $clang = (Get-Command clang.exe).Source
-          "LIBCLANG_PATH=$(Split-Path -Parent $clang)" >> $env:GITHUB_ENV
-
       - name: Test both crates
         # Git Bash can put its own link.exe ahead of Visual Studio's linker.
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) {
+            throw 'Visual Studio with C++ build tools was not found'
+          }
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           $linker = Get-Command link.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source
           Write-Host "Using linker: $linker"
+          $clang = (Get-Command clang.exe).Source
+          $env:LIBCLANG_PATH = Split-Path -Parent $clang
 
           $cargoArgs = @('--verbose')
           if ($env:PROFILE -eq 'release') {
@@ -195,10 +206,11 @@ jobs:
 
       - name: Upload build diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-windows-${{ matrix.method }}-${{ matrix.profile }}
+          if-no-files-found: ignore
           path: |
-            target/**/build/ipopt-sys-*/output
-            target/**/build/ipopt-sys-*/stderr
-            target/**/build/ipopt-sys-*/out/ipopt_config.json
+            target/**/build/ipopt-sys*/**/output
+            target/**/build/ipopt-sys*/**/stderr
+            target/**/build/ipopt-sys*/**/out/ipopt_config.json
