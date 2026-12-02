@@ -1243,13 +1243,15 @@ fn pkg_config_link_info(primary_lib: &str, lib: pkg_config::Library) -> LinkInfo
         ..
     } = lib;
     let primary_kind = check_pkg_config_lib_type(primary_lib, &link_paths);
+    // Let shared dependencies load their own dependencies. For example,
+    // Ubuntu's ipopt.pc lists MUMPS but omits the libraries its archive needs.
     let libs = libs
         .into_iter()
         .map(|name| {
-            let kind = if matches!(primary_kind, LibKind::Static) && name != primary_lib {
-                check_pkg_config_lib_type(&name, &link_paths)
-            } else {
+            let kind = if name == primary_lib {
                 primary_kind
+            } else {
+                LibKind::Dynamic
             };
             (kind, name)
         })
@@ -1269,8 +1271,7 @@ fn check_pkg_config_lib_type(lib_name: &str, link_paths: &[PathBuf]) -> LibKind 
         return LibKind::Dynamic;
     }
 
-    // A file such as Ubuntu's libm.a can be a linker script. Rust can only
-    // bundle archives, so leave scripts and libraries without archives dynamic.
+    // An .a file can be a linker script. Rust can only bundle real archives.
     let static_lib = format!("lib{}.a", lib_name);
     let magic = link_paths.iter().find_map(|dir| {
         let mut file = File::open(dir.join(&static_lib)).ok()?;
