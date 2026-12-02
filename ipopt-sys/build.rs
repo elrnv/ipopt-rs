@@ -611,9 +611,28 @@ fn download_file(path: &Path, url: &str, sha256: &str) -> Result<(), Error> {
         fs::remove_file(&temporary_path)?;
     }
 
-    let result = download_file_to_path(&temporary_path, url)
+    let mut result = download_file_to_path(&temporary_path, url);
+    for delay in [1, 2] {
+        match result {
+            Err(
+                Error::UrlFailure
+                | Error::DownloadFailure {
+                    response_code: 429 | 500..=599,
+                    ..
+                },
+            ) => {
+                warn!("Retrying download from {} in {}s", url, delay);
+                std::thread::sleep(std::time::Duration::from_secs(delay));
+                result = download_file_to_path(&temporary_path, url);
+            }
+            _ => break,
+        }
+    }
+
+    let result = result
         .and_then(|()| check_sha256(&temporary_path, sha256))
         .and_then(|()| {
+            #[cfg(target_os = "windows")]
             if path.exists() {
                 fs::remove_file(path)?;
             }
@@ -628,10 +647,15 @@ fn download_file(path: &Path, url: &str, sha256: &str) -> Result<(), Error> {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn download_file_to_path(path: &Path, url: &str) -> Result<(), Error> {
+    use std::time::Duration;
+
     let file = File::create(path)?;
     let mut writer = BufWriter::new(file);
     let mut easy = Easy::new();
     easy.follow_location(true)?;
+    easy.connect_timeout(Duration::from_secs(15))?;
+    easy.low_speed_limit(1024)?;
+    easy.low_speed_time(Duration::from_secs(30))?;
     easy.url(url).map_err(|_| Error::UrlFailure)?;
     easy.write_function(move |data| {
         writer
@@ -640,7 +664,10 @@ fn download_file_to_path(path: &Path, url: &str) -> Result<(), Error> {
             .map_err(|_| curl::easy::WriteError::Pause)
     })
     .map_err(|_| Error::UrlFailure)?;
-    easy.perform().map_err(|_| Error::UrlFailure)?;
+    easy.perform().map_err(|err| {
+        warn!("Download from {} failed: {}", url, err);
+        Error::from(err)
+    })?;
     if easy.response_code().map_err(|_| Error::UrlFailure)? != 200 {
         return Err(Error::DownloadFailure {
             response_code: easy.response_code().unwrap_or_default(),
@@ -1391,13 +1418,13 @@ fn prepare_thirdparty_script(path: &Path) -> Result<(), Error> {
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_netlib_sources(third_party: &Path) -> Result<(), Error> {
+fn prepare_netlib_sources(third_party: &Path, cache_dir: &Path) -> Result<(), Error> {
     // The legacy COIN-OR makefiles expect fixed-form BLAS files such as dnrm2.f.
     // Newer standalone BLAS tarballs ship some of those routines as .f90 files.
-    let archive_path = third_party.join("lapack-3.4.2.tgz");
+    let archive_path = cache_dir.join("lapack-3.4.2.tgz");
     download_file(
         &archive_path,
-        "https://www.netlib.org/lapack/lapack-3.4.2.tgz",
+        "https://netlib.org/lapack/lapack-3.4.2.tgz",
         "60a65daaf16ec315034675942618a2230521ea7adf85eea788ee54841072faf0",
     )?;
     Archive::new(GzDecoder::new(File::open(archive_path)?)).unpack(third_party)?;
@@ -1528,7 +1555,7 @@ fn build_with_default_blas(
                 "afc9a0caeb1f4611a9f904fbecaacfa6149695ba",
             )?;
             #[cfg(target_os = "linux")]
-            prepare_netlib_sources(&third_party)?;
+            prepare_netlib_sources(&third_party, root_dir.parent().ok_or(Error::IOError)?)?;
             link_libs.push((LibKind::Static, "coinlapack".to_string()));
             link_libs.push((LibKind::Static, "coinblas".to_string()));
         }
