@@ -5,7 +5,7 @@ library.
 
 [![On crates.io](https://img.shields.io/crates/v/ipopt.svg)](https://crates.io/crates/ipopt)
 [![On docs.rs](https://docs.rs/ipopt/badge.svg)](https://docs.rs/ipopt/)
-[![Build status](https://travis-ci.org/elrnv/ipopt-rs.svg?branch=master)](https://travis-ci.org/elrnv/ipopt-rs)
+[![Build status](https://github.com/elrnv/ipopt-rs/actions/workflows/build.yml/badge.svg?branch=master)](https://github.com/elrnv/ipopt-rs/actions/workflows/build.yml)
 
 From the Ipopt webpage:
 
