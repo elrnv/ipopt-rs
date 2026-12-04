@@ -12,6 +12,19 @@
 //   See the License for the specific language governing permissions and
 //   limitations under the License.
 
+//! # Goals
+//!
+//! 1. Make this library build without external dependencies on all major platforms.
+//! 2. Use all available local dependencies to build this library if any to make the build process
+//!    as fast as possible. This also allows developers with optimized/personalized blas/lapack
+//!    environments to use their configuration without needing to customize this build process.
+//!
+//! This build file is responsible for:
+//!
+//! 1. Finding or building the Ipopt library.
+//! 2. Building the custom ipopt_cnlp interface linking to the found/built Ipopt in step 1.
+//! 3. Building this Rust library and linking in all necessary dependencies.
+
 use curl::easy::Easy;
 use log::*;
 use serde::{Deserialize, Serialize};
