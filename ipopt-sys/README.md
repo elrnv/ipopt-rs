@@ -38,6 +38,26 @@ Currently supported methods for getting the Ipopt library:
 The Unix source-build paths are tested on Linux and macOS. Windows support targets the MSVC Rust
 toolchain and uses an installed Ipopt package or the pinned official Windows binary fallback.
 
+### Selecting a build method
+
+By default, the build tries the methods above in order. Set `IPOPT_BUILD_METHOD` to require a
+specific method; if it fails, the build stops instead of trying a fallback.
+
+| Method | Platforms | Required installation |
+| --- | --- | --- |
+| `auto` (default) | Linux, macOS, Windows MSVC | Automatically discover, build, or download Ipopt |
+| `pkg-config` | Linux, macOS | Ipopt registered with pkg-config |
+| `system` | Linux, macOS | Ipopt in a standard system library/header directory |
+| `source` | Linux, macOS | Fortran compiler; OpenBLAS on Linux, Accelerate on macOS; builds MUMPS/METIS |
+| `source-netlib` | Linux | Fortran compiler; builds MUMPS/METIS and netlib BLAS/LAPACK |
+| `source-mkl` | Linux, macOS Intel | MKL static libraries and TBB, located using `MKLROOT` and `TBBROOT` |
+| `installed` | Windows MSVC | Ipopt package specified by `IPOPT_DIR` |
+| `prebuilt` | Linux x86_64, macOS Intel, Windows MSVC | Download the pinned binary package |
+
+GitHub Actions tests these paths in debug and release mode, including both Linux pkg-config
+link modes and both crates' test suites. macOS ARM tests pkg-config and MUMPS/Accelerate source
+builds; the legacy JuliaOpt binaries and MKL packages are Intel-only.
+
 ### Windows (MSVC)
 
 Install the Visual Studio C++ build tools, CMake, and LLVM/libclang. Then either install Ipopt and
