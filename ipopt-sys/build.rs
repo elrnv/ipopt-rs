@@ -437,9 +437,7 @@ fn download_and_install_prebuilt_binary() -> Result<LinkInfo, Error> {
     let tarball_path = download_dir.join(file_name);
     debug!("tarball_path = {:?}", &tarball_path);
 
-    if !tarball_path.exists() {
-        download_tarball(&tarball_path, &BINARY_URL, BINARY_MD5, BINARY_SHA1)?;
-    }
+    download_tarball(&tarball_path, &BINARY_URL, BINARY_MD5, BINARY_SHA1)?;
 
     // Remove previously extracted files if any
     debug!("unpacked_dir = {:?}", &unpacked_dir);
@@ -505,7 +503,9 @@ fn download_and_install_prebuilt_binary() -> Result<LinkInfo, Error> {
     fs::create_dir_all(&download_dir)?;
 
     let archive_path = download_dir.join("Ipopt-3.13.3-win64-msvs2019-md.zip");
-    download_file(&archive_path, WINDOWS_BINARY_URL, WINDOWS_BINARY_SHA256)?;
+    download_verified_file(&archive_path, WINDOWS_BINARY_URL, |path| {
+        check_sha256(path, WINDOWS_BINARY_SHA256)
+    })?;
 
     let unpacked_dir = download_dir.join(WINDOWS_BINARY_NAME);
     if !unpacked_dir.exists() {
@@ -558,9 +558,12 @@ fn stage_windows_import_library(source: &Path) -> Result<PathBuf, Error> {
     Ok(destination_dir)
 }
 
-#[cfg(target_os = "windows")]
-fn download_file(path: &Path, url: &str, sha256: &str) -> Result<(), Error> {
-    if check_sha256(path, sha256).is_ok() {
+fn download_verified_file(
+    path: &Path,
+    url: &str,
+    verify: impl Fn(&Path) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if verify(path).is_ok() {
         return Ok(());
     }
 
@@ -573,9 +576,29 @@ fn download_file(path: &Path, url: &str, sha256: &str) -> Result<(), Error> {
         fs::remove_file(&temporary_path)?;
     }
 
-    let result = download_file_to_path(&temporary_path, url)
-        .and_then(|()| check_sha256(&temporary_path, sha256))
+    info!("Downloading {}", url);
+    let mut result = download_file_to_path(&temporary_path, url);
+    for delay in [1, 2] {
+        match result {
+            Err(
+                Error::UrlFailure
+                | Error::DownloadFailure {
+                    response_code: 429 | 500..=599,
+                    ..
+                },
+            ) => {
+                warn!("Retrying download from {} in {}s", url, delay);
+                std::thread::sleep(std::time::Duration::from_secs(delay));
+                result = download_file_to_path(&temporary_path, url);
+            }
+            _ => break,
+        }
+    }
+
+    let result = result
+        .and_then(|()| verify(&temporary_path))
         .and_then(|()| {
+            #[cfg(target_os = "windows")]
             if path.exists() {
                 fs::remove_file(path)?;
             }
@@ -588,12 +611,17 @@ fn download_file(path: &Path, url: &str, sha256: &str) -> Result<(), Error> {
     result
 }
 
-#[cfg(target_os = "windows")]
 fn download_file_to_path(path: &Path, url: &str) -> Result<(), Error> {
+    use std::time::Duration;
+
     let file = File::create(path)?;
     let mut writer = BufWriter::new(file);
     let mut easy = Easy::new();
     easy.follow_location(true)?;
+    easy.connect_timeout(Duration::from_secs(15))?;
+    easy.timeout(Duration::from_secs(120))?;
+    easy.low_speed_limit(1024)?;
+    easy.low_speed_time(Duration::from_secs(30))?;
     easy.url(url).map_err(|_| Error::UrlFailure)?;
     easy.write_function(move |data| {
         writer
@@ -602,7 +630,10 @@ fn download_file_to_path(path: &Path, url: &str) -> Result<(), Error> {
             .map_err(|_| curl::easy::WriteError::Pause)
     })
     .map_err(|_| Error::UrlFailure)?;
-    easy.perform().map_err(|_| Error::UrlFailure)?;
+    easy.perform().map_err(|err| {
+        warn!("Download from {} failed: {}", url, err);
+        Error::from(err)
+    })?;
     if easy.response_code().map_err(|_| Error::UrlFailure)? != 200 {
         return Err(Error::DownloadFailure {
             response_code: easy.response_code().unwrap_or_default(),
@@ -863,31 +894,9 @@ fn download_tarball(
     md5: &str,
     sha1: &str,
 ) -> Result<(), Error> {
-    if !tarball_path.exists() {
-        info!("Tarball doesn't exist, downloading...");
-        let f = File::create(tarball_path).unwrap();
-        let mut writer = BufWriter::new(f);
-        let mut easy = Easy::new();
-        easy.follow_location(true)?;
-        easy.url(binary_url).unwrap();
-        easy.write_function(move |data| Ok(writer.write(data).unwrap()))
-            .unwrap();
-        easy.perform().unwrap();
-
-        let response_code = easy.response_code().unwrap();
-        if response_code != 200 {
-            return Err(Error::DownloadFailure {
-                response_code,
-                url: binary_url.to_string(),
-            });
-        } else {
-            info!("Download successful!");
-        }
-    }
-
-    check_tarball_hashes(&tarball_path, md5, sha1)?;
-
-    Ok(())
+    download_verified_file(tarball_path, binary_url, |path| {
+        check_tarball_hashes(path, md5, sha1)
+    })
 }
 
 /// Build Ipopt statically linked to MKL if possible. Return the path to the ipopt library.
@@ -1282,9 +1291,7 @@ fn download_and_unpack_thirdparty(
 
     let binary_url = format!("{}{}", url, &file_name);
 
-    if !tarball_path.exists() {
-        download_tarball(&tarball_path, &binary_url, md5, sha1)?;
-    }
+    download_tarball(&tarball_path, &binary_url, md5, sha1)?;
 
     let unpacked_dir = third_party.join(name);
 
