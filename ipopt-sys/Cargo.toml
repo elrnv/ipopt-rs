@@ -19,18 +19,22 @@ approx = "0.5"
 [build-dependencies]
 bindgen = "0.71"
 curl = "0.4"
-tar = "0.4"
-flate2 = "1.0"
-pkg-config = "0.3"
 cmake = "0.1"
 lazy_static = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0" }
 log = "0.4"
 env_logger = "0.11"
+
+[target.'cfg(not(windows))'.build-dependencies]
+pkg-config = "0.3"
+tar = "0.4"
+flate2 = "1.0"
 md-5 = "0.10.6"
 sha1 = "0.10.6"
 
-[target.'cfg(windows)'.build-dependencies]
+[target.'cfg(any(target_os = "linux", windows))'.build-dependencies]
 sha2 = "0.11"
+
+[target.'cfg(windows)'.build-dependencies]
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
