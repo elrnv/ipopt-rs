@@ -8,7 +8,6 @@ readme = "README.md"
 edition = "2018"
 rust-version = "1.88"
 
-homepage = "https://github.com/elrnv/ipopt-rs"
 repository = "https://github.com/elrnv/ipopt-rs"
 documentation = "https://docs.rs/ipopt-rs"
 
