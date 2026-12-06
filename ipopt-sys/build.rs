@@ -537,14 +537,13 @@ fn download_and_install_prebuilt_binary() -> Result<LinkInfo, Error> {
     fs::copy(&source_lib, install_lib.join("ipopt.lib"))?;
     copy_windows_runtime_dlls(source_bin, &install_bin)?;
 
-    // Cargo does not add a DLL's directory to the Windows loader search path.
-    // Put the downloaded runtime beside debug/test executables as a convenience,
-    // installed Ipopt distributions still use IPOPT_DIR/bin on PATH.
+    // Keep the downloaded runtime available to executables launched directly.
     copy_runtime_to_profile(source_bin)?;
 
     let link_info = LinkInfo {
         libs: vec![(LibKind::Dynamic, "ipopt".to_string())],
-        search_paths: vec![install_lib],
+        // Cargo adds native search paths under OUT_DIR to PATH for cargo test and cargo run.
+        search_paths: vec![install_lib, install_bin],
         include_paths: vec![install_dir.join("include")],
     };
     save_link_info(&link_info)?;
