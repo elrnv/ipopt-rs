@@ -15,7 +15,8 @@
 use crate::unix_pins::*;
 use crate::{
     download_verified_file, link_info_path, load_link_info, save_link_info, Error, InstallMethod,
-    LibKind, LinkInfo,
+    LibKind, LinkInfo, DOWNLOAD_CONNECT_TIMEOUT_SECS, DOWNLOAD_LOW_SPEED_TIME_SECS,
+    DOWNLOAD_MIN_BYTES_PER_SEC,
 };
 use flate2::read::GzDecoder;
 use log::*;
@@ -291,8 +292,7 @@ fn check_tarball_hashes(tarball_path: &Path, md5: &str, sha1: &str) -> Result<()
     Ok(())
 }
 
-/// Build the CNLP interface.
-/// Download a tarball if it doesn't already exist.
+/// Use a cached tarball if its checksums match. Otherwise download and verify it.
 fn download_tarball(
     tarball_path: &Path,
     binary_url: &str,
@@ -663,12 +663,14 @@ fn download_and_unpack_thirdparty(
 // The pinned third-party builders predate HTTPS and assume wget is installed.
 fn prepare_thirdparty_script(path: &Path) -> Result<(), Error> {
     let script = fs::read_to_string(path)?;
+    let download_command = format!(
+        "wgetcmd=\"curl -f -L -O --connect-timeout {DOWNLOAD_CONNECT_TIMEOUT_SECS} --speed-limit {DOWNLOAD_MIN_BYTES_PER_SEC} --speed-time {DOWNLOAD_LOW_SPEED_TIME_SECS} --retry 2 --retry-max-time 180\""
+    );
     let script = script
         .lines()
         .map(|line| {
             if line.trim_start().starts_with("wgetcmd=") {
-                "wgetcmd=\"curl -f -L -O --connect-timeout 15 --max-time 120 --retry 2 --retry-max-time 180\""
-                    .to_string()
+                download_command.clone()
             } else if line.starts_with("wgetcount=") {
                 // We use curl even when wget is absent on Linux.
                 "wgetcount=1".to_string()

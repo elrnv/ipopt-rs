@@ -33,6 +33,10 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
+const DOWNLOAD_CONNECT_TIMEOUT_SECS: u64 = 15;
+const DOWNLOAD_MIN_BYTES_PER_SEC: u32 = 1;
+const DOWNLOAD_LOW_SPEED_TIME_SECS: u64 = 30;
+
 // Download pins. Update the release version and the corresponding checksums together.
 #[cfg(unix)]
 mod unix_pins {
@@ -186,7 +190,7 @@ fn main() {
                 method
             )
         });
-        install().unwrap_or_else(|err| panic!("IPOPT_BUILD_METHOD={} failed: {:?}", method, err))
+        install().unwrap_or_else(|err| panic!("IPOPT_BUILD_METHOD={} failed: {}", method, err))
     };
     link(build_cnlp(&link_info.include_paths), link_info)
         .expect("Failed to create bindings for Ipopt library.");
@@ -197,13 +201,13 @@ fn try_automatic_install() -> Result<LinkInfo, String> {
     for (description, install) in platform::AUTO_METHODS {
         match install() {
             Ok(info) => return Ok(info),
-            Err(err) => message.push_str(&format!("{}: {:?}\n\n", description, err)),
+            Err(err) => message.push_str(&format!("{}: {}\n\n", description, err)),
         }
     }
     Err(message)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 enum Error {
     SystemLibNotFound,
     #[cfg(unix)]
@@ -214,7 +218,42 @@ enum Error {
     },
     UrlFailure,
     IOError,
+    LocalIo {
+        operation: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
     HashMismatch,
+}
+
+impl Error {
+    fn io_at(operation: &'static str, path: &Path, source: std::io::Error) -> Self {
+        Self::LocalIo {
+            operation,
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(err) => write!(f, "{err:?}"),
+            Self::DownloadFailure { response_code, url } => {
+                write!(f, "download from {url} returned HTTP {response_code}")
+            }
+            Self::LocalIo {
+                operation,
+                path,
+                source,
+            } => {
+                write!(f, "{operation} {}: {source}", path.display())
+            }
+            other => write!(f, "{other:?}"),
+        }
+    }
 }
 
 impl From<std::io::Error> for Error {
@@ -283,35 +322,50 @@ fn download_verified_file(
 }
 
 fn download_file_to_path(path: &Path, url: &str) -> Result<(), Error> {
+    let file = File::create(path).map_err(|err| Error::io_at("create download", path, err))?;
+    download_to_writer(path, url, &mut BufWriter::new(file))
+}
+
+fn download_to_writer(path: &Path, url: &str, writer: &mut impl Write) -> Result<(), Error> {
     use std::time::Duration;
 
-    let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
     let mut easy = Easy::new();
     easy.follow_location(true)?;
-    easy.connect_timeout(Duration::from_secs(15))?;
-    easy.timeout(Duration::from_secs(120))?;
-    easy.low_speed_limit(1024)?;
-    easy.low_speed_time(Duration::from_secs(30))?;
-    easy.url(url).map_err(|_| Error::UrlFailure)?;
-    easy.write_function(move |data| {
-        writer
-            .write_all(data)
-            .map(|_| data.len())
-            .map_err(|_| curl::easy::WriteError::Pause)
-    })
-    .map_err(|_| Error::UrlFailure)?;
-    easy.perform().map_err(|err| {
+    easy.connect_timeout(Duration::from_secs(DOWNLOAD_CONNECT_TIMEOUT_SECS))?;
+    easy.low_speed_limit(DOWNLOAD_MIN_BYTES_PER_SEC)?;
+    easy.low_speed_time(Duration::from_secs(DOWNLOAD_LOW_SPEED_TIME_SECS))?;
+    easy.url(url)?;
+
+    let mut write_error = None;
+    let result = {
+        let mut transfer = easy.transfer();
+        transfer.write_function(|data| match writer.write_all(data) {
+            Ok(()) => Ok(data.len()),
+            Err(err) => {
+                write_error = Some(err);
+                // A short write aborts the transfer. Keep the original I/O error.
+                Ok(0)
+            }
+        })?;
+        transfer.perform()
+    };
+    if let Some(err) = write_error {
+        return Err(Error::io_at("write download", path, err));
+    }
+    result.map_err(|err| {
         warn!("Download from {} failed: {}", url, err);
         Error::from(err)
     })?;
-    if easy.response_code().map_err(|_| Error::UrlFailure)? != 200 {
+    let response_code = easy.response_code()?;
+    if response_code != 200 {
         return Err(Error::DownloadFailure {
-            response_code: easy.response_code().unwrap_or_default(),
+            response_code,
             url: url.to_string(),
         });
     }
-    Ok(())
+    writer
+        .flush()
+        .map_err(|err| Error::io_at("flush download", path, err))
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
