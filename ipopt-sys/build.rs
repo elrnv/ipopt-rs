@@ -400,16 +400,17 @@ fn link_info_path() -> PathBuf {
     output.join("ipopt_config.json")
 }
 
+fn install_key_path() -> PathBuf {
+    link_info_path().with_file_name("ipopt_install_key")
+}
+
 // Create Pkg-Config-like file to remember how the ipopt library was installed so we don't have to
 // build it every time.
 fn save_link_info(info: &LinkInfo, cache_key: Option<&str>) -> Result<(), Error> {
     let json = serde_json::to_string(info).expect("Failed to serialize link info.");
     let mut file = fs::File::create(link_info_path())?;
     write!(&mut file, "{}", json)?;
-    fs::write(
-        link_info_path().with_file_name("ipopt_install_key"),
-        cache_key.unwrap_or_default(),
-    )?;
+    fs::write(install_key_path(), cache_key.unwrap_or_default())?;
     Ok(())
 }
 

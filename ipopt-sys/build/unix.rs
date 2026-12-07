@@ -14,13 +14,14 @@
 
 use crate::unix_pins::*;
 use crate::{
-    download_verified_file, link_info_path, load_link_info, save_link_info, Error, InstallMethod,
+    download_verified_file, install_key_path, load_link_info, save_link_info, Error, InstallMethod,
     LibKind, LinkInfo, DOWNLOAD_CONNECT_TIMEOUT_SECS, DOWNLOAD_LOW_SPEED_TIME_SECS,
     DOWNLOAD_MIN_BYTES_PER_SEC,
 };
 use flate2::read::GzDecoder;
 use log::*;
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -170,59 +171,26 @@ fn download_and_install_prebuilt_binary() -> Result<LinkInfo, Error> {
     );
     let cache_key = format!("prebuilt:{binary_url}:{PREBUILT:?}:{LIB_MAJ_VER}.{LIB_MIN_VER}");
 
-    // Extract the filename from the URL
-    let mut base_name = file_name.clone();
-    remove_suffix(&mut base_name, ".tar.gz");
-    debug!("base_name = {}", &base_name);
-
-    // Create download directory if it doesn't yet exist
-    let crate_dir = PathBuf::from(&env::var("CARGO_MANIFEST_DIR").unwrap());
-    let target_dir = crate_dir.join("target");
-    debug!("target_dir = {:?}", &target_dir);
-    if !target_dir.exists() {
-        fs::create_dir(&target_dir).unwrap();
-    }
-
-    let download_dir = target_dir.join(format!("ipopt-{}-binaries", PREBUILT_VERSION));
-    debug!("download_dir = {:?}", &download_dir);
-    if !download_dir.exists() {
-        fs::create_dir(&download_dir).unwrap();
-    }
-
-    // Download and extract the tarball if the library isn't there.
-    let unpacked_dir = download_dir.join(base_name);
-    let output = PathBuf::from(&env::var("OUT_DIR").unwrap());
-    let install_dir = output.clone();
+    let prebuilt_dir =
+        PathBuf::from(env::var_os("OUT_DIR").ok_or(Error::IOError)?).join("ipopt-prebuilt");
+    let install_dir = prebuilt_dir.join("install");
     let library_file = versioned_library_name();
-    let lib_dir = install_dir.join("lib");
-    let library_path = lib_dir.join(&library_file);
-    debug!("library_path = {:?}", &library_path);
-
-    if library_path.exists() && cached_install_matches(&cache_key) {
-        // Nothing to be done, library is already installed
-        return Ok(load_link_info()?);
+    if let Some(info) = cached_install(&cache_key, &prebuilt_dir, &library_file) {
+        return Ok(info);
     }
 
-    fs::remove_file(lib_dir.join(major_versioned_library_name())).ok();
-    fs::remove_file(lib_dir.join(library_name())).ok();
-
-    // Build destination path
-    let tarball_path = download_dir.join(file_name);
-    debug!("tarball_path = {:?}", &tarball_path);
-
+    let archive_cache = archive_cache_dir(&format!("ipopt-{}-binaries", PREBUILT_VERSION))?;
+    let tarball_path = archive_cache_path(&archive_cache, &file_name, PREBUILT.hashes.sha1);
     download_tarball(&tarball_path, &binary_url, &PREBUILT.hashes)?;
 
-    // Remove previously extracted files if any
-    debug!("unpacked_dir = {:?}", &unpacked_dir);
-    fs::remove_dir_all(&unpacked_dir).ok();
+    invalidate_install_key()?;
+    reset_build_directory(&prebuilt_dir)?;
+    let unpacked_dir = prebuilt_dir.join("archive");
+    extract_tarball(&tarball_path, &unpacked_dir);
 
-    extract_tarball(tarball_path, &unpacked_dir);
-
-    // Copy lib
-    if !lib_dir.exists() {
-        fs::create_dir(&lib_dir)?;
-    }
-
+    let lib_dir = install_dir.join("lib");
+    let library_path = lib_dir.join(&library_file);
+    fs::create_dir_all(&lib_dir)?;
     let downloaded_lib_path = unpacked_dir.join("lib").join(&library_file);
 
     info!("Creating symlinks for dynamic libraries...");
@@ -315,81 +283,70 @@ fn build_and_install_ipopt(backend: SourceBackend) -> Result<LinkInfo, Error> {
     );
     let file_name = format!("{}.tar.gz", IPOPT_SOURCE.version);
     let binary_url = format!("{}{}", IPOPT_SOURCE.url_base, file_name);
-    debug!("binary_url = {}", &binary_url);
-
-    // Create download directory if it doesn't yet exist
-    let crate_dir = PathBuf::from(&env::var("CARGO_MANIFEST_DIR").unwrap());
-    let target_dir = crate_dir.join("target");
-    debug!("target_dir = {:?}", &target_dir);
-    if !target_dir.exists() {
-        fs::create_dir(&target_dir).unwrap();
+    let source_builds =
+        PathBuf::from(env::var_os("OUT_DIR").ok_or(Error::IOError)?).join("ipopt-source");
+    if let Some(info) = cached_install(&cache_key, &source_builds, "libipopt.a") {
+        return Ok(info);
     }
 
-    let download_dir = target_dir.join(format!("ipopt-{}-source", IPOPT_SOURCE.version));
-    debug!("download_dir = {:?}", &download_dir);
-    if !download_dir.exists() {
-        fs::create_dir(&download_dir).unwrap();
-    }
-
-    // Download, extract and compile the tarball if the library isn't there.
-    let unpacked_dir = download_dir.join(&format!("Ipopt-releases-{}", IPOPT_SOURCE.version));
-    let output = PathBuf::from(&env::var("OUT_DIR").unwrap());
-    let install_dir = output.clone();
-    let library_file = format!("lib{}.a", LIBRARY);
-    let library_path = install_dir.join("lib").join(&library_file);
-    if library_path.exists() && cached_install_matches(&cache_key) {
-        // Library is already installed, retrieve link info and return.
-        return Ok(load_link_info()?);
-    }
-
-    // Build destination path
-    let tarball_path = download_dir.join(file_name);
-    debug!("tarball_path = {:?}", &tarball_path);
-
+    let archive_cache = archive_cache_dir(&format!("ipopt-{}-source", IPOPT_SOURCE.version))?;
+    let tarball_path = archive_cache_path(&archive_cache, &file_name, IPOPT_SOURCE.hashes.sha1);
     download_tarball(&tarball_path, &binary_url, &IPOPT_SOURCE.hashes)?;
+    invalidate_install_key()?;
 
-    // Remove previously extracted files if any
-    debug!("unpacked_dir = {:?}", &unpacked_dir);
-    fs::remove_dir_all(&unpacked_dir).ok();
-
-    extract_tarball(tarball_path, &download_dir);
-
-    // Configure and compile
-    // We shall compile ipopt in the same mode we build the sys library. This will allow users
-    // to debug the internals of ipopt more easily.
+    // Match Cargo's debug setting so users can debug Ipopt itself.
     let debug: bool = env::var("DEBUG").unwrap().parse().unwrap();
-    debug!("debug build? {}", debug);
-
-    let build_dir = unpacked_dir
-        .join("build")
-        .join(if debug { "debug" } else { "release" });
-
-    if !build_dir.exists() {
-        fs::create_dir_all(&build_dir).unwrap();
-    }
-
-    // Remember project root directory
-    let proj_root_dir = env::current_dir().unwrap();
-    env::set_current_dir(build_dir).unwrap();
-
-    // Build a static lib for ipopt.
-    let res = match backend {
-        SourceBackend::Auto => build_with_mkl(&install_dir, debug)
-            .or_else(|_| build_with_default_blas(&install_dir, debug, SourceBackend::Auto)),
-        SourceBackend::Mkl => build_with_mkl(&install_dir, debug),
-        SourceBackend::Default | SourceBackend::Netlib => {
-            build_with_default_blas(&install_dir, debug, backend)
-        }
+    let attempt = |backend| {
+        build_source_attempt(
+            &source_builds,
+            &archive_cache,
+            &tarball_path,
+            debug,
+            backend,
+        )
     };
-
-    // Restore current directory
-    env::set_current_dir(proj_root_dir).unwrap();
-
-    let libs_info = res?; // Propagate any errors after we have restored the current dir.
-
+    let libs_info = match backend {
+        SourceBackend::Auto => {
+            attempt(SourceBackend::Mkl).or_else(|_| attempt(SourceBackend::Auto))
+        }
+        _ => attempt(backend),
+    }?;
     save_link_info(&libs_info, Some(&cache_key))?;
 
     Ok(libs_info)
+}
+
+struct SourceDirs {
+    source: PathBuf,
+    build: PathBuf,
+    install: PathBuf,
+}
+
+fn build_source_attempt(
+    source_builds: &Path,
+    archive_cache: &Path,
+    tarball_path: &Path,
+    debug: bool,
+    backend: SourceBackend,
+) -> Result<LinkInfo, Error> {
+    let backend_dir = source_builds.join(match backend {
+        SourceBackend::Mkl => "mkl",
+        SourceBackend::Netlib => "netlib",
+        SourceBackend::Auto | SourceBackend::Default => "default",
+    });
+    reset_build_directory(&backend_dir)?;
+    extract_tarball(tarball_path, &backend_dir);
+    let dirs = SourceDirs {
+        source: backend_dir.join(format!("Ipopt-releases-{}", IPOPT_SOURCE.version)),
+        build: backend_dir.join("build"),
+        install: backend_dir.join("install"),
+    };
+    fs::create_dir_all(&dirs.build)?;
+
+    match backend {
+        SourceBackend::Mkl => build_with_mkl(&dirs, debug),
+        _ => build_with_default_blas(&dirs, archive_cache, debug, backend),
+    }
 }
 
 /// Linear algebra backend for Unix source builds.
@@ -402,7 +359,8 @@ enum SourceBackend {
 }
 
 // Build Ipopt static lib with MKL in the current directory.
-fn build_with_mkl(install_dir: &Path, debug: bool) -> Result<LinkInfo, Error> {
+fn build_with_mkl(dirs: &SourceDirs, debug: bool) -> Result<LinkInfo, Error> {
+    let install_dir = &dirs.install;
     let mkl_libs = ["mkl_intel_lp64", "mkl_tbb_thread", "mkl_core"];
 
     // Look for intel MKL and link to its libraries if found.
@@ -509,38 +467,29 @@ fn build_with_mkl(install_dir: &Path, debug: bool) -> Result<LinkInfo, Error> {
         }
     };
 
-    run(
-        env::current_dir()?
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("configure")
-            .to_str()
-            .unwrap(),
-        |cmd| {
-            let cmd = cmd
-                .arg(format!("--prefix={}", install_dir.display()))
-                .args(host::BUILD_FLAGS)
-                .arg(blas.clone());
+    run(dirs.source.join("configure"), &dirs.build, |cmd| {
+        let cmd = cmd
+            .arg(format!("--prefix={}", install_dir.display()))
+            .args(host::BUILD_FLAGS)
+            .arg(&blas);
 
-            if debug {
-                cmd.arg(format!("--enable-debug-ipopt"))
-            } else {
-                cmd
-            }
-        },
-    );
+        if debug {
+            cmd.arg("--enable-debug-ipopt")
+        } else {
+            cmd
+        }
+    });
 
     let num_cpus = env::var("NUM_JOBS").unwrap_or(1.to_string());
-    run("make", |cmd| cmd.arg(format!("-j{}", num_cpus)));
-    //run("make", |cmd| cmd.arg("test")); // Ensure everything is working
-    run("make", |cmd| cmd.arg("install")); // Install to install_dir
+    run("make", &dirs.build, |cmd| {
+        cmd.arg(format!("-j{}", num_cpus))
+    });
+    run("make", &dirs.build, |cmd| cmd.arg("install"));
 
     if cfg!(unix) {
         // Strip extraneous modules from the archive. This is an Ipopt artifact.
         let libipopt_a = format!("{}/lib/libipopt.a", install_dir.display());
-        run("ar", |cmd| {
+        run("ar", &dirs.build, |cmd| {
             cmd.arg("-d")
                 .arg(&libipopt_a)
                 .arg("libmkl_intel_lp64.a")
@@ -551,7 +500,7 @@ fn build_with_mkl(install_dir: &Path, debug: bool) -> Result<LinkInfo, Error> {
                 .arg("libmkl_core.a")
         });
         if !cfg!(target_os = "macos") {
-            run("ar", |cmd| {
+            run("ar", &dirs.build, |cmd| {
                 cmd.arg("-d")
                     .arg(&libipopt_a)
                     .arg("libmkl_intel_lp64.a")
@@ -638,7 +587,8 @@ fn download_and_unpack_thirdparty(
     let version = release.version;
     let file_name = format!("{}.tar.gz", version);
 
-    let tarball_path = cache_dir.join(format!("ThirdParty-{}-{}", name, file_name));
+    let cache_name = format!("ThirdParty-{name}-{file_name}");
+    let tarball_path = archive_cache_path(cache_dir, &cache_name, release.hashes.sha1);
     debug!("tarball_path = {:?}", &tarball_path);
 
     let binary_url = format!("{}{}", release.url_base, file_name);
@@ -686,12 +636,12 @@ fn prepare_thirdparty_script(path: &Path) -> Result<(), Error> {
 
 // Build Ipopt static lib with Default libs.
 fn build_with_default_blas(
-    install_dir: &Path,
+    dirs: &SourceDirs,
+    cache_dir: &Path,
     debug: bool,
     backend: SourceBackend,
 ) -> Result<LinkInfo, Error> {
-    let build_dir = env::current_dir().unwrap();
-    let root_dir = build_dir.parent().unwrap().parent().unwrap();
+    let install_dir = &dirs.install;
     let mut link_info = LinkInfo {
         libs: vec![(LibKind::Static, LIBRARY.to_string())],
         search_paths: vec![install_dir.join("lib")],
@@ -699,25 +649,21 @@ fn build_with_default_blas(
     };
 
     // Build prepackaged solvers.
-    let third_party = root_dir.join("ThirdParty");
-    let cache_dir = root_dir.parent().ok_or(Error::IOError)?;
+    let third_party = dirs.source.join("ThirdParty");
     let metis_dir = third_party.join("Metis");
     let mumps_dir = third_party.join("Mumps");
 
     download_and_unpack_thirdparty(&third_party, cache_dir, "Metis", &METIS)?;
     download_and_unpack_thirdparty(&third_party, cache_dir, "Mumps", &MUMPS)?;
 
-    env::set_current_dir(metis_dir).unwrap();
-    prepare_thirdparty_script(Path::new("get.Metis"))?;
-    run(
-        env::current_dir()?.join("get.Metis").to_str().unwrap(),
-        |cmd| cmd,
-    );
+    let get_metis = metis_dir.join("get.Metis");
+    prepare_thirdparty_script(&get_metis)?;
+    run(&get_metis, &metis_dir, |cmd| cmd);
 
     // METIS 4 comments out this variadic prototype. Apart from failing on
     // current Clang, that passes varargs incorrectly on macOS ARM. Use void*
     // for the first pointer so callers need no incompatible pointer casts.
-    let metis_lib = Path::new(METIS_SOURCE_DIR).join("Lib");
+    let metis_lib = metis_dir.join(METIS_SOURCE_DIR).join("Lib");
     let prototype = metis_lib.join("proto.h");
     fs::write(
         &prototype,
@@ -735,12 +681,9 @@ fn build_with_default_blas(
             .replace("va_start(plist, ptr1);", "va_start(plist, first);"),
     )?;
 
-    env::set_current_dir(mumps_dir).unwrap();
-    prepare_thirdparty_script(Path::new("get.Mumps"))?;
-    run(
-        env::current_dir()?.join("get.Mumps").to_str().unwrap(),
-        |cmd| cmd,
-    );
+    let get_mumps = mumps_dir.join("get.Mumps");
+    prepare_thirdparty_script(&get_mumps)?;
+    run(&get_mumps, &mumps_dir, |cmd| cmd);
 
     link_info
         .libs
@@ -750,9 +693,7 @@ fn build_with_default_blas(
         .push((LibKind::Static, "coinmetis".to_string()));
     let netlib = host::configure_blas(&mut link_info, backend, &third_party, cache_dir)?;
 
-    env::set_current_dir(&build_dir).unwrap();
-
-    run(root_dir.join("configure").to_str().unwrap(), |cmd| {
+    run(dirs.source.join("configure"), &dirs.build, |cmd| {
         let cmd = cmd
             .arg(format!("--prefix={}", install_dir.display()))
             .args(host::BUILD_FLAGS);
@@ -769,18 +710,35 @@ fn build_with_default_blas(
     });
 
     let num_cpus = env::var("NUM_JOBS").unwrap_or(1.to_string());
-    run("make", |cmd| cmd.arg(format!("-j{}", num_cpus)));
-    //run("make", |cmd| cmd.arg("test")); // Ensure everything is working
-    run("make", |cmd| cmd.arg("install")); // Install to install_dir
+    run("make", &dirs.build, |cmd| {
+        cmd.arg(format!("-j{}", num_cpus))
+    });
+    run("make", &dirs.build, |cmd| cmd.arg("install"));
 
     Ok(link_info)
 }
 
-fn remove_suffix(value: &mut String, suffix: &str) {
-    if value.ends_with(suffix) {
-        let n = value.len();
-        value.truncate(n - suffix.len());
+fn archive_cache_dir(subdir: &str) -> Result<PathBuf, Error> {
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or(Error::IOError)?);
+    let cache_dir = manifest_dir.join("target").join(subdir);
+    fs::create_dir_all(&cache_dir)
+        .map_err(|err| Error::io_at("create archive cache", &cache_dir, err))?;
+    Ok(cache_dir)
+}
+
+fn archive_cache_path(cache_dir: &Path, file_name: &str, checksum: &str) -> PathBuf {
+    // Two builds can publish the same pinned file atomically, without replacing a different pin.
+    cache_dir.join(format!("{checksum}-{file_name}"))
+}
+
+fn reset_build_directory(directory: &Path) -> Result<(), Error> {
+    match fs::remove_dir_all(directory) {
+        Ok(()) => (),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+        Err(err) => return Err(Error::io_at("remove build directory", directory, err)),
     }
+    fs::create_dir_all(directory)
+        .map_err(|err| Error::io_at("create build directory", directory, err))
 }
 
 fn extract_tarball<P: AsRef<Path> + std::fmt::Debug, P2: AsRef<Path> + std::fmt::Debug>(
@@ -797,12 +755,12 @@ fn extract_tarball<P: AsRef<Path> + std::fmt::Debug, P2: AsRef<Path> + std::fmt:
     a.unpack(extract_to).unwrap();
 }
 
-fn run<F>(name: &str, mut configure: F)
+fn run<F>(name: impl AsRef<OsStr>, working_dir: &Path, mut configure: F)
 where
     F: FnMut(&mut Command) -> &mut Command,
 {
     let mut command = Command::new(name);
-    let configured = configure(&mut command);
+    let configured = configure(command.current_dir(working_dir));
     info!("Executing {:?}", configured);
     if !configured.status().unwrap().success() {
         panic!("failed to execute {:?}", configured);
@@ -810,10 +768,24 @@ where
     info!("Command {:?} finished successfully", configured);
 }
 
-fn cached_install_matches(key: &str) -> bool {
-    fs::read_to_string(link_info_path().with_file_name("ipopt_install_key"))
-        .map(|cached| cached == key)
-        .unwrap_or(false)
+fn invalidate_install_key() -> Result<(), Error> {
+    let path = install_key_path();
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(Error::io_at("remove install cache key", &path, err)),
+    }
+}
+
+fn cached_install(key: &str, build_directory: &Path, library_file: &str) -> Option<LinkInfo> {
+    if fs::read_to_string(install_key_path()).ok()?.as_str() != key {
+        return None;
+    }
+    let info = load_link_info().ok()?;
+    info.search_paths
+        .iter()
+        .any(|path| path.starts_with(build_directory) && path.join(library_file).is_file())
+        .then_some(info)
 }
 
 #[cfg(target_os = "linux")]
@@ -903,7 +875,7 @@ mod host {
         // Newer standalone BLAS tarballs ship some of those routines as .f90 files.
         let directory = format!("lapack-{}", NETLIB_LAPACK.version);
         let file_name = format!("{}.tgz", directory);
-        let archive_path = cache_dir.join(&file_name);
+        let archive_path = archive_cache_path(cache_dir, &file_name, NETLIB_LAPACK.sha256);
         let binary_url = format!("{}{}", NETLIB_LAPACK.url_base, file_name);
         download_verified_file(&archive_path, &binary_url, |path| {
             crate::check_sha256(path, NETLIB_LAPACK.sha256)

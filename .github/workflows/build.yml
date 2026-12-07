@@ -140,7 +140,7 @@ jobs:
             target/**/build/ipopt-sys*/**/output
             target/**/build/ipopt-sys*/**/stderr
             target/**/build/ipopt-sys*/**/out/ipopt_config.json
-            ipopt-sys/target/**/config.log
+            target/**/build/ipopt-sys*/**/out/ipopt-source/**/config.log
 
   windows:
     name: Windows MSVC / ${{ matrix.method }} / ${{ matrix.profile }}
