@@ -201,7 +201,10 @@ fn try_automatic_install() -> Result<LinkInfo, String> {
     for (description, install) in platform::AUTO_METHODS {
         match install() {
             Ok(info) => return Ok(info),
-            Err(err) => message.push_str(&format!("{}: {}\n\n", description, err)),
+            Err(err) => {
+                debug!("{description}: {err}");
+                message.push_str(&format!("{description}: {err}\n\n"));
+            }
         }
     }
     Err(message)
@@ -223,6 +226,11 @@ enum Error {
         path: PathBuf,
         source: std::io::Error,
     },
+    MissingCargoEnv(&'static str),
+    LinkInfo {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
     HashMismatch,
 }
 
@@ -240,7 +248,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             #[cfg(unix)]
-            Self::Unix(err) => write!(f, "{err:?}"),
+            Self::Unix(err) => write!(f, "{err}"),
             Self::DownloadFailure { response_code, url } => {
                 write!(f, "download from {url} returned HTTP {response_code}")
             }
@@ -250,6 +258,14 @@ impl std::fmt::Display for Error {
                 source,
             } => {
                 write!(f, "{operation} {}: {source}", path.display())
+            }
+            Self::MissingCargoEnv(name) => write!(f, "Cargo did not set {name}"),
+            Self::LinkInfo { path, source } => {
+                write!(
+                    f,
+                    "invalid Ipopt link information at {}: {source}",
+                    path.display()
+                )
             }
             other => write!(f, "{other:?}"),
         }
@@ -395,33 +411,36 @@ fn check_sha256(path: &Path, expected: &str) -> Result<(), Error> {
     }
 }
 
-fn link_info_path() -> PathBuf {
-    let output = PathBuf::from(&env::var("OUT_DIR").unwrap());
-    output.join("ipopt_config.json")
+fn cargo_directory(name: &'static str) -> Result<PathBuf, Error> {
+    env::var_os(name)
+        .map(PathBuf::from)
+        .ok_or(Error::MissingCargoEnv(name))
 }
 
-fn install_key_path() -> PathBuf {
-    link_info_path().with_file_name("ipopt_install_key")
+fn install_key_path() -> Result<PathBuf, Error> {
+    Ok(cargo_directory("OUT_DIR")?.join("ipopt_install_key"))
 }
 
 // Create Pkg-Config-like file to remember how the ipopt library was installed so we don't have to
 // build it every time.
 fn save_link_info(info: &LinkInfo, cache_key: Option<&str>) -> Result<(), Error> {
-    let json = serde_json::to_string(info).expect("Failed to serialize link info.");
-    let mut file = fs::File::create(link_info_path())?;
-    write!(&mut file, "{}", json)?;
-    fs::write(install_key_path(), cache_key.unwrap_or_default())?;
-    Ok(())
+    let path = cargo_directory("OUT_DIR")?.join("ipopt_config.json");
+    let json = serde_json::to_vec(info).map_err(|source| Error::LinkInfo {
+        path: path.clone(),
+        source,
+    })?;
+    fs::write(&path, json).map_err(|err| Error::io_at("write link information", &path, err))?;
+    let key_path = install_key_path()?;
+    fs::write(&key_path, cache_key.unwrap_or_default())
+        .map_err(|err| Error::io_at("write install cache key", &key_path, err))
 }
 
 // Read the Pkg-Config-like file to check how the ipopt library was installed so we don't have to
 // build it every time.
 fn load_link_info() -> Result<LinkInfo, Error> {
-    use std::io::Read;
-    let mut file = fs::File::open(link_info_path())?;
-    let mut info = String::new();
-    file.read_to_string(&mut info)?;
-    Ok(serde_json::from_str(&info).expect("Failed to deserialize link info."))
+    let path = cargo_directory("OUT_DIR")?.join("ipopt_config.json");
+    let json = fs::read(&path).map_err(|err| Error::io_at("read link information", &path, err))?;
+    serde_json::from_slice(&json).map_err(|source| Error::LinkInfo { path, source })
 }
 
 fn build_cnlp(ipopt_include_paths: &[PathBuf]) -> PathBuf {
